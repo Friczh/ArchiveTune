@@ -5,9 +5,10 @@ It applies to ArchiveTune builds containing `ModulePackageReader`, older release
 do not acquire ZIP package support by renaming a file. The package and API version
 numbers are independent of your provider's own version.
 
-A module supplies alternative audio for an existing song. ArchiveTune keeps the
-song's identity, displayed metadata, library entry, and queue position. Modules
-do not add a source picker, music search destination, or browsing screen.
+A module supplies alternative audio, lyrics, track details, or canvas video for an
+existing song. ArchiveTune keeps the song's identity, displayed metadata, library
+entry, and queue position. Modules do not add a source picker, music search
+destination, or browsing screen.
 
 No provider, account, endpoint, or catalog is bundled by this specification. You
 must implement the integration with your chosen audio source. This guide does
@@ -21,6 +22,8 @@ not provide an audio service or a working lossless provider.
 - [JavaScript entry point](#javascript-entry-point)
 - [Track search](#track-search)
 - [Stream resolution and lossless audio](#stream-resolution-and-lossless-audio)
+- [Playback error handling](#playback-error-handling)
+- [Lyrics, track details, and canvas](#lyrics-track-details-and-canvas)
 - [Host APIs and limits](#host-apis-and-limits)
 - [App attestation](#app-attestation)
 - [Package and install](#package-and-install)
@@ -129,7 +132,7 @@ the credential setting when your service does not need one.
 | `module.author` | Optional string. |
 | `module.description` | Optional string, at most 8,192 characters. |
 | `module.labels` | Optional array of strings. Informational provider declarations, not verification of an active stream. `tags` is also accepted and merged with labels. |
-| `module.capabilities` | Required array of unique supported method names. Must include `searchTracks` and `getTrackStreamUrl` and exactly match the known methods actually exported by the script. |
+| `module.capabilities` | Required array of unique supported method names that exactly matches the known methods exported by the script. Declare `searchTracks` and `getTrackStreamUrl` together for audio. A module without them must declare at least one of `getLyrics`, `getTrackMetadata`, or `getCanvas`, and cannot declare `onPlaybackError`. |
 | `module.settings` | Optional object mapping setting keys to field declarations, or an array of declarations with unique string `key` values. |
 | `module.displayName` | Optional user-facing name, at most 256 characters. Used in installed rows, details, and installation review, the stable `id` is unchanged. Local name edits take precedence. |
 | `module.homepage` / `module.repository` | Optional absolute HTTP(S) project/source URLs, at most 2,048 characters. Displayed as links in review/details. |
@@ -144,7 +147,7 @@ the credential setting when your service does not need one.
 | `module.qualityLabel` | Optional label for the generated quality setting, defaults to the key `quality`. |
 
 Supported required feature IDs are `fetch@1`, `settings@1`, `streamResolution@1`,
-`packagedIcon@1`, `qualityOptions@1`, and `appAttestation@1`. These describe the host functionality
+`packagedIcon@1`, `qualityOptions@1`, `appAttestation@1`, and `songContext@1`. These describe the host functionality
 implemented by this build. publish the exact app build you verified, not just API v1.
 
 ### Optional icon
@@ -169,9 +172,14 @@ need conversion to `.arch`. See [Extension compatibility](#extension-compatibili
 for package, authentication, and transfer behavior.
 
 Supported capability names are `searchTracks`, `getTrackStreamUrl`, `getAlbum`,
-`getArtist`, and `getPlaylist`. Only the first two are called by automatic audio
-resolution. Optional album/artist/playlist capabilities are informational in the
-current application, declaring them does not create browsing UI.
+`getArtist`, `getPlaylist`, `onPlaybackError`, `getLyrics`, `getTrackMetadata`, and
+`getCanvas`. The first two are called by automatic audio resolution, and
+`onPlaybackError` is called when your stream fails during playback, see
+[Playback error handling](#playback-error-handling). The last three supply
+content for the song being played, see
+[Lyrics, track details, and canvas](#lyrics-track-details-and-canvas).
+Optional album/artist/playlist capabilities are informational in the current
+application, declaring them does not create browsing UI.
 
 Manifest identity, metadata, labels, and settings override corresponding script
 properties. Do not duplicate them in `module.exports`. Capability declarations
@@ -302,8 +310,9 @@ Signature: `searchTracks(query, limit, context)`.
 
 - `query` is a title/primary-artist query created from the existing song.
 - `limit` is currently `10`. Respect it, the host parses at most 100 results.
-- `context.settings` contains typed values. Track context is not supplied to
-  search in API v1.
+- `context.settings` contains typed values.
+- `context.song` describes the ArchiveTune song being resolved, see
+  [Song context](#song-context). Provider track context is not supplied to search.
 
 Return an array of track objects, or an object containing `tracks: [...]`. An
 empty array means the request succeeded and there were no results. Throw on
@@ -335,7 +344,43 @@ Signature: `getTrackStreamUrl(trackId, quality, context)`.
 `trackId` is the selected provider ID. `context.track` contains the selected
 provider candidate: `id`, `title`, `artist`, `artists`, and known album, duration,
 explicit, and ISRC fields. `context.metadata` and `context.item` are aliases of
-that same object. This is not a YouTube account or authentication context.
+that same object. `context.song` is the ArchiveTune song that this candidate was
+matched against, see [Song context](#song-context). Neither is a YouTube account
+or authentication context.
+
+### Song context
+
+Both `searchTracks` and `getTrackStreamUrl` receive `context.song`, the metadata
+ArchiveTune holds for the song being resolved. It is read-only and describes
+the song in the user's queue or library, not your provider's result. Every key is
+always present. Unknown values are `null`, never guessed or empty placeholders.
+
+| Field | Meaning |
+| --- | --- |
+| `id` | ArchiveTune song ID. For online songs this is the YouTube Music video ID. |
+| `title` | Displayed song title. |
+| `artist` | Artist names joined with `, `. |
+| `artists` | Array of artist-name strings, in credit order. |
+| `artistDetails` | Array of `{name, id}` objects in the same order. `id` is the YouTube Music channel/browse ID, or `null`. |
+| `album` / `albumId` | Album title and YouTube Music album browse ID. |
+| `albumArtist` | Album artist credit when known. |
+| `duration` / `durationMs` | Running time in seconds and milliseconds. |
+| `explicit` | `true` when the source marks the song explicit, otherwise `null`. `false` is never asserted because the source does not reliably report it. |
+| `year` | Release year. |
+| `trackNumber` / `discNumber` | Position on the album. |
+| `thumbnailUrl` | Artwork URL as stored by ArchiveTune. |
+| `query` | The exact search string passed as `query`. |
+
+ISRC, lyrics, and personal library data such as likes, play counts, or download
+state are not included. ArchiveTune does not hold verified ISRCs for its songs.
+Use this context to build provider-specific lookups, such as an album search or
+duration filter. ArchiveTune's own matcher still decides which candidate is
+accepted. When a stream is refreshed after expiry, `context.song` is filled again
+from the library. It is `null` only when the song is no longer known there.
+
+Declare `songContext@1` in `requiredRuntimeFeatures` when your module cannot work
+without this object. Older builds then refuse installation instead of passing
+`undefined`.
 
 Return a JSON-serializable object describing an accessible audio resource:
 
@@ -382,6 +427,171 @@ fallback only according to its own declared settings. The application continues
 through the committed enabled-provider order and then YouTube when resolution
 fails, a module cannot force the application's other providers to select a
 particular quality.
+
+## Playback error handling
+
+By default, an error while a module stream is playing is final: playback stops,
+or skips to the next song when **Auto skip to next song when error occurs** is on, and the error dialog
+names your module. Export and declare `onPlaybackError` to decide what happens
+instead. Older ArchiveTune builds reject the unknown capability during
+installation, so the handler is never silently ignored.
+
+Signature: `onPlaybackError(error, context)`. `context` has the same `settings`,
+`track`, and `song` fields as stream resolution. `error` describes the failure:
+
+| Field | Meaning |
+| --- | --- |
+| `trackId` | The provider track ID whose stream failed. |
+| `category` | `http`, `network`, `timeout`, `parsing`, `decoding`, `audio_output`, or `other`. |
+| `httpStatus` | Status of the failed media request when the server answered, otherwise `null`. |
+| `code` / `errorCode` | Media3 error name and number, for example `ERROR_CODE_IO_BAD_HTTP_STATUS` / `2004`. Diagnostic only, prefer `category` for decisions. |
+| `positionMs` / `durationMs` | Playback position at the failure, and the known duration or `null`. |
+| `attempt` | `1` for the first failure of this stream, higher after retries. |
+| `variant` / `mimeType` | The failing stream's declared variant and MIME type. |
+
+Return one of these actions, as an object `{action: "..."}` or as the bare string:
+
+| Action | Host behavior |
+| --- | --- |
+| `retry` | Calls `getTrackStreamUrl` again for the same track with `context.playbackError` set to the `error` object, then resumes at the failed position. Use it to refresh an expired or rejected URL, or to pick another mirror or quality. At most 2 retries per song and module. The budget resets once playback is running again or another song plays. Parsing and decoding retries also discard this stream's partially cached audio. |
+| `fallback` | Skips your module for this song for 10 minutes and resolves again through the next enabled module, then YouTube. Allowed once per song and module. |
+| `fail` | Stops with your explanation: `{action: "fail", message: "Your session expired. Sign in again in module settings."}`. The error dialog shows it beside your module name. Control characters are removed and the message is cut to 200 characters. Never include tokens or URLs. |
+| `default`, `null`, or nothing | Normal handling, as if no handler existed. |
+
+When a retry or fallback budget is used up, the host applies `default`. The
+handler has 10 seconds. A handler that throws, times out, or returns an unknown
+action is treated as `default`, and the module diagnostics record it. A retry
+whose `getTrackStreamUrl` call fails also ends in `default`. The handler is not
+called for completed offline downloads or for failures before your stream was
+selected. A thrown `getTrackStreamUrl` already moves on to the next provider.
+Each decision is recorded as the module's last playback outcome, for example
+`PLAYBACK/HTTP/403/RETRY`.
+
+```javascript
+async function onPlaybackError(error, context) {
+  if (error.category === 'http' && error.httpStatus === 403 && error.attempt === 1) return 'retry';
+  if (error.category === 'http' && error.httpStatus === 401) {
+    return {action: 'fail', message: 'Your account session expired. Open the module settings and sign in again.'};
+  }
+  if (error.category === 'decoding') return 'fallback';
+  return 'default';
+}
+```
+
+On the retry, `getTrackStreamUrl(trackId, quality, context)` sees
+`context.playbackError` and can choose a different source. Extension-runtime
+modules register `onPlaybackError(error, context)` with `registerExtension`, and
+receive the same object in `download`'s `options.playbackError`.
+
+## Lyrics, track details, and canvas
+
+A module can supply lyrics, track details, and canvas video in addition to audio,
+or instead of it. Export the method and declare it in `module.capabilities`. A
+module without `searchTracks` and `getTrackStreamUrl` is never asked for audio and
+is not listed among the consulted sources when playback fails. Older ArchiveTune
+builds reject the unknown capability names during installation.
+
+These methods run only while **Use modules** and your module are enabled. They
+receive `(song, context)`. `song` is the [song context](#song-context) object, and
+`context` carries the same `settings` and `song` fields as audio resolution. They
+can run for any song with a title and artist, including local files, so the song's
+title, artists, and album are sent to your service. When the user edits the title
+or artist in the lyrics search screen, `song.title`, `song.artists`, and
+`song.query` carry the edited values.
+
+Return `null` when you have nothing for the song. Throw on transport,
+authentication, or parsing failures. A network failure or timeout is treated as
+temporarily unavailable, not as a confirmed absence.
+
+### Lyrics
+
+Signature: `getLyrics(song, context)`. Return one object, or an array of up to 8
+alternatives:
+
+| Field | Meaning |
+| --- | --- |
+| `format` | Required. `ttml`, `lrc`, `syllable`, or `plain`. |
+| `lyrics` | Required text, at most 1 MiB of UTF-8. `text` is accepted as an alias. |
+| `author` | Optional credit for the lyrics, at most 256 characters. |
+| `sourceUrl` | Optional HTTP(S) page for the lyrics. |
+
+ArchiveTune checks that the text matches the declared format, and rejects the
+result with `LYRICS_FORMAT_MISMATCH` when it does not:
+
+- `ttml`: a TTML document with a root `<tt>` element in the
+  `http://www.w3.org/ns/ttml` namespace. Time lines with `begin` and `end` on `<p>`,
+  and words or syllables with `begin` and `end` on `<span>`.
+- `lrc`: line-synchronized LRC, one `[mm:ss.xx]` tag per line.
+- `syllable`: enhanced LRC. Each line has a `[mm:ss.xx]` tag, and each word or
+  syllable is preceded by a `<mm:ss.xx>` tag giving its start time.
+- `plain`: unsynchronized text without timestamps or markup.
+
+```text
+[00:12.00]<00:12.00>Hel<00:12.40>lo <00:12.80>world
+```
+
+```xml
+<tt xmlns="http://www.w3.org/ns/ttml">
+  <body><div>
+    <p begin="12.0s" end="14.0s"><span begin="12.0s" end="12.8s">Hello</span> <span begin="12.8s" end="14.0s">world</span></p>
+  </div></body>
+</tt>
+```
+
+Enabled lyrics modules are asked before the built-in lyrics providers, in module
+priority order, and each call is limited to 8 seconds. ArchiveTune keeps its usual
+selection: word-synchronized lyrics are preferred over line-synchronized lyrics,
+which are preferred over plain text, and earlier providers win ties. Lyrics are
+credited to your module's name, followed by `author` when supplied. Every returned
+alternative is offered when the user searches for other lyrics. Changing the
+module's configuration invalidates its cached results.
+
+### Track details
+
+Signature: `getTrackMetadata(song, context)`. Return an object with any of these
+fields. They are shown in the song's media information sheet, under **Details**,
+credited to your module. They do not change the library entry.
+
+| Field | Type |
+| --- | --- |
+| `title`, `album`, `albumArtist`, `label`, `copyright`, `key`, `language` | String |
+| `releaseDate` | String as you want it displayed, at most 64 characters |
+| `artists`, `genres`, `composers`, `lyricists`, `producers` | String or array of up to 32 strings |
+| `isrc`, `upc` | String, at most 32 characters |
+| `bpm` | Number greater than 0 and below 1000 |
+| `explicit` | Boolean |
+| `artworkUrl` | HTTPS URL |
+| `url` | HTTP(S) URL for the track on your service |
+| `description` | String, at most 8,192 characters |
+
+Strings are limited to 2,048 characters unless stated otherwise. Unknown fields
+are ignored and invalid types fail the call. Enabled modules are asked in priority
+order and the first non-empty result is shown. The call is limited to 15 seconds.
+
+### Canvas
+
+Signature: `getCanvas(song, context)`. Return a looping video for the player
+background:
+
+| Field | Meaning |
+| --- | --- |
+| `videoUrl` / `videoUrlVertical` | HTTPS progressive video, such as MP4. Downloaded into the canvas cache. |
+| `animated` / `animatedVertical` | HTTPS video or HLS playlist used when no progressive URL is given. |
+| `staticImage` | Optional HTTPS still image. |
+| `title` / `artist` | The track the canvas belongs to. Defaults to the requested song. |
+
+At least one video URL is required. The regular player uses `videoUrl` or
+`animated`, and the vertical full-screen player uses `videoUrlVertical` or
+`animatedVertical`, so a canvas without the matching orientation is skipped there.
+Canvas requests carry no custom headers or
+cookies, so URLs must be directly accessible. ArchiveTune rejects a canvas whose
+`title` and primary `artist` do not match the requested song. With the extension
+runtime, every URL must be allowed by `permissions.network`.
+
+Select **Modules**, or **All**, as the canvas source in canvas settings. **All**
+tries modules first. Canvas settings, Wi-Fi only, low-data mode, and cache limits
+apply to module canvases as they do to the built-in sources. Each module call is
+limited to 20 seconds.
 
 ## Host APIs and limits
 
@@ -776,6 +986,9 @@ and redacted codes, arbitrary provider exception messages are not displayed.
 
 | Code / outcome | What to inspect |
 | --- | --- |
+| `INVALID_LYRICS_RESULT`, `INVALID_LYRICS_FORMAT`, `LYRICS_FORMAT_MISMATCH` | Return lyrics objects with a supported `format` and text that matches it. |
+| `INVALID_METADATA_RESULT`, `INVALID_CANVAS_RESULT`, `INVALID_CONTENT_FIELD`, `INVALID_CONTENT_URL` | Check field types, length limits, and that canvas and artwork URLs use HTTPS. |
+| `CONTENT_TIMEOUT` | Return lyrics within 8 seconds, track details within 15, and canvas within 20. |
 | `ARCH_ZIP`, `ARCH_ENTRY`, missing-file errors | ZIP format, compression, exact root filenames, duplicates, extra files, encryption, or damaged entries. |
 | `ARCH_SIZE` or invalid-document size errors | Compressed package, uncompressed entries, and normalized source limits. |
 | `ARCH_UTF8` | Encode both files as UTF-8. |
@@ -845,7 +1058,7 @@ An imported extension's `minAppVersion` refers to its originating host. It is re
 extension data, not compared numerically with ArchiveTune's version. Required
 runtime features determine host compatibility. This implementation recognizes
 `signedSession@3`, `sessionGrant@1`, `downloadSegments@1`,
-`preparedContext@1`, and `appAttestation@1`, `apiV3@1` is not implemented.
+`preparedContext@1`, `appAttestation@1`, and `songContext@1`, `apiV3@1` is not implemented.
 
 ### Authoring a compatible `.arch`
 
@@ -868,8 +1081,10 @@ ArchiveTune even when the extension runtime is selected.
 | --- | --- |
 | `registerExtension(object)` | Exactly one registration with callable track-search and download methods is required. |
 | `initialize(settings)` | Receives flat, typed setting values. Initialization runs when that engine's configuration changes, a returned `false` fails the operation. |
-| `searchTracks(query, limit)` | Results are mapped from extension fields such as `name`, `artists`, `album_name`, and `duration_ms` before the existing recording matcher runs. |
-| `download(id, quality, outputPath, onProgress, options)` | Runs in transfer-resolution mode. The host captures the first file-transfer request and stops the extension's download pipeline there. No successful file download or local output path is fabricated. |
+| `searchTracks(query, limit, options)` | `options.song` is the [song context](#song-context). Results are mapped from extension fields such as `name`, `artists`, `album_name`, and `duration_ms` before the existing recording matcher runs. |
+| `onPlaybackError(error, context)` | Optional. Same contract as [Playback error handling](#playback-error-handling). `context.song` and `context.track` are supplied, settings arrive through `initialize`. |
+| `getLyrics`, `getTrackMetadata`, `getCanvas` `(song, options)` | Optional. Same results as [Lyrics, track details, and canvas](#lyrics-track-details-and-canvas). `options.song` is the song context, settings arrive through `initialize`. The extension runtime still requires its audio methods. |
+| `download(id, quality, outputPath, onProgress, options)` | `options.song` is the [song context](#song-context). `options.playbackError` is set when the host retries after `onPlaybackError` returned `retry`. Runs in transfer-resolution mode. The host captures the first file-transfer request and stops the extension's download pipeline there. No successful file download or local output path is fabricated. |
 | `http.get/head/delete(url, headers)` | Synchronous, cancellable HTTP with status, body, final URL, headers, and permission checks. Nested `headers`/`params` options are accepted for GET helpers. |
 | `http.post/put/patch(url, body, headers)` | String bodies are preserved, object bodies are JSON encoded. Content type defaults to JSON when a body is present. |
 | `http.request(url, options)` | Generic synchronous request with `method`, `headers`, and `body`. |
@@ -949,8 +1164,12 @@ target app/device before publishing compatibility claims.
 - Verify the actual returned encoding at every declared quality, a tag alone is
   not a quality check.
 - Check that changing YouTube quality does not change your module's request.
+- If you supply lyrics, check each declared format in the lyrics view, including
+  word timing for `ttml` and `syllable`.
 - If you use app attestation, confirm that your server rejects a debug build, a
   build signed with another key, and a replayed nonce or request signature.
+- If you export `onPlaybackError`, check each action against a real failing
+  stream, and confirm that it returns `default` once your own recovery is exhausted.
 - Verify playback and applicable downloads against your real service.
 - Publish source, service requirements, supported qualities, version history,
   and the ArchiveTune build/API versions you actually checked. Do not claim
